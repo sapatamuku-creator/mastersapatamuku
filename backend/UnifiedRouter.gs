@@ -27,6 +27,8 @@ function doGet(e) {
       return handleCentralPost({ action: 'runWishesWatcher' });
     case 'setupWishesWatcher':
       return handleCentralPost({ action: 'setupWishesWatcher' });
+    case 'syncAllMetadataClients':
+      return handleCentralPost({ action: 'syncAllMetadataClients' });
     case 'getMasterData':
     case 'getMasterDataAngpao':
     case 'getPrintQueue':
@@ -87,6 +89,7 @@ function doPost(e) {
       case 'syncAllInvitationConfigs':
       case 'runWishesWatcher':
       case 'setupWishesWatcher':
+      case 'syncAllMetadataClients':
       case 'createMidtransTransaction':
       case 'sendOTP':
       case 'sendCustomEmail':

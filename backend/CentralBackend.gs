@@ -182,6 +182,7 @@ function handleCentralPost(request) {
     case 'syncAllInvitationConfigs': return createResponse({ status: "success", message: syncAllInvitationConfigsToSupabase() });
     case 'runWishesWatcher': return createResponse({ status: "success", message: watchAndScrapeThirdPartyWishes() });
     case 'setupWishesWatcher': return createResponse({ status: "success", message: setupWishesWatcherTrigger() });
+    case 'syncAllMetadataClients': return createResponse({ status: "success", message: syncAllMetadataClients() });
     case 'checkSlot': return handleCheckSlot(request);
     case 'getClientProfile': return handleGetClientProfile(request);
     case 'sendCustomEmail': return handleSendCustomEmail(request);
@@ -1753,6 +1754,23 @@ function syncAllInvitationConfigsToSupabase() {
   }
 }
 
+function decodeHtmlEntities_(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/&#x([0-9a-f]+);/gi, function(_, hex) {
+      try { return String.fromCodePoint(parseInt(hex, 16)); } catch (e) { return ""; }
+    })
+    .replace(/&#(\d+);/g, function(_, dec) {
+      try { return String.fromCodePoint(parseInt(dec, 10)); } catch (e) { return ""; }
+    })
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, " ");
+}
+
 function watchAndScrapeThirdPartyWishes() {
   const logs = [];
   try {
@@ -1792,27 +1810,58 @@ function watchAndScrapeThirdPartyWishes() {
         
         // ─── CASE A: LEAFITATION ───
         if (link.includes("leafitation.com")) {
-          // 1. Fetch HTML halaman untuk mendapatkan post_id
-          const htmlResponse = UrlFetchApp.fetch(link, { muteHttpExceptions: true });
+          const browserUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+          // 1. Fetch HTML halaman untuk mendapatkan post_id + nonce komentar
+          const htmlResponse = UrlFetchApp.fetch(link, {
+            muteHttpExceptions: true,
+            headers: { "User-Agent": browserUa }
+          });
           if (htmlResponse.getResponseCode() === 200) {
             const html = htmlResponse.getContentText();
-            const postIdMatch = html.match(/post_id=(\d+)/) || html.match(/"post":(\d+)/) || html.match(/posts\/(\d+)/) || html.match(/postId["']\s*:\s*(\d+)/);
-            if (postIdMatch) {
+            const postIdMatch = html.match(/[?&]post_id=(\d+)/) || html.match(/name=["']post_id["'][^>]*value=["'](\d+)/i) || html.match(/"post":(\d+)/) || html.match(/postId["']\s*:\s*(\d+)/);
+            const nonceMatch = html.match(/"cuiNonce"\s*:\s*"([a-zA-Z0-9]+)"/) || html.match(/'cuiNonce'\s*:\s*'([a-zA-Z0-9]+)'/);
+
+            if (postIdMatch && nonceMatch) {
               const postId = postIdMatch[1];
-              // 2. Fetch comments dari API WordPress WP-JSON
-              const commentUrl = "https://inv.leafitation.com/wp-json/wp/v2/comments?post=" + postId + "&per_page=100";
-              const commentRes = UrlFetchApp.fetch(commentUrl, { muteHttpExceptions: true });
+              const nonce = nonceMatch[1];
+              const originMatch = link.match(/^https?:\/\/[^\/]+/);
+              const origin = originMatch ? originMatch[0] : "https://invi.leafitation.com";
+
+              // 2. WP-JSON diblokir (401), jadi pakai endpoint admin-ajax milik
+              //    plugin Comments UI (leafitation-wedding) yang dipakai halaman.
+              const commentRes = UrlFetchApp.fetch(origin + "/wp-admin/admin-ajax.php", {
+                method: "post",
+                muteHttpExceptions: true,
+                headers: {
+                  "User-Agent": browserUa,
+                  "Referer": link
+                },
+                payload: {
+                  action: "get_comments",
+                  post_id: postId,
+                  get: "1000",
+                  order: "DESC",
+                  nonce: nonce
+                }
+              });
+
               if (commentRes.getResponseCode() === 200) {
-                const items = JSON.parse(commentRes.getContentText());
-                for (let j = 0; j < items.length; j++) {
-                  const author = String(items[j].author_name || "").trim();
-                  const rawContent = String(items[j].content.rendered || "");
-                  const content = rawContent.replace(/<[^>]*>/g, '').replace(/[\r\n\t]+/g, ' ').trim();
+                const commentHtml = commentRes.getContentText();
+                const commentRegex = /<a[^>]*class=["']cui-commenter-name["'][^>]*title=["']([^"']*)["'][^>]*>[\s\S]*?<div[^>]*class=["']cui-comment-text["'][^>]*>([\s\S]*?)<\/div>/gi;
+                let match;
+                while ((match = commentRegex.exec(commentHtml)) !== null) {
+                  const author = decodeHtmlEntities_(String(match[1] || "")).replace(/\s+/g, " ").trim();
+                  const content = decodeHtmlEntities_(String(match[2] || "").replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
                   if (author && content) {
                     wishes.push({ nama: author, ucapan: content });
                   }
                 }
+              } else {
+                logs.push(`- Klien [SSID: ${ssid}]: admin-ajax Leafitation HTTP ${commentRes.getResponseCode()}`);
               }
+            } else {
+              logs.push(`- Klien [SSID: ${ssid}]: post_id/nonce komentar tidak ditemukan di ${link}`);
             }
           }
         }
@@ -1882,6 +1931,70 @@ function watchAndScrapeThirdPartyWishes() {
     const errMsg = "Error watchAndScrapeThirdPartyWishes: " + err.toString();
     console.error(errMsg);
     return errMsg;
+  }
+}
+
+/**
+ * Backfill metadata_client untuk semua client aktif yang belum punya baris.
+ * Tanpa baris ini, watchAndScrapeThirdPartyWishes tidak punya link_invitation
+ * dan klien tersebut dilewati.
+ */
+function syncAllMetadataClients() {
+  const logs = [];
+  try {
+    const headers = {
+      "apikey": SUPABASE_KEY,
+      "Authorization": "Bearer " + SUPABASE_KEY
+    };
+
+    const profileRes = supabaseFetch(SUPABASE_URL + "/rest/v1/client_public_profile?select=ssid,subdomain,client_name&status=eq.Active&limit=1000", {
+      method: "get",
+      headers: headers,
+      muteHttpExceptions: true
+    });
+    if (profileRes.getResponseCode() !== 200) {
+      return "Gagal mengambil client_public_profile: " + profileRes.getContentText();
+    }
+    const profiles = JSON.parse(profileRes.getContentText());
+
+    const metaRes = supabaseFetch(SUPABASE_URL + "/rest/v1/metadata_client?select=ssid&limit=1000", {
+      method: "get",
+      headers: headers,
+      muteHttpExceptions: true
+    });
+    const existing = new Set();
+    if (metaRes.getResponseCode() === 200) {
+      JSON.parse(metaRes.getContentText()).forEach(function(row) {
+        if (row.ssid) existing.add(row.ssid);
+      });
+    }
+
+    let synced = 0;
+    for (let i = 0; i < profiles.length; i++) {
+      const client = profiles[i];
+      const ssid = String(client.ssid || "").trim();
+      if (!ssid || existing.has(ssid)) continue;
+
+      try {
+        const ss = SpreadsheetApp.openById(ssid);
+        const sheet = ss.getSheets()[0];
+        const firstLabel = String(sheet.getRange("A1").getValue() || "");
+        if (firstLabel.indexOf("Nama Pengantin") === -1) {
+          logs.push(`- ${client.subdomain || ssid}: dilewati (format Sheet1 tidak dikenali)`);
+          continue;
+        }
+        syncMetadataClientToSupabase(ssid, sheet);
+        existing.add(ssid);
+        synced++;
+        logs.push(`- ${client.subdomain || ssid}: metadata disinkronkan`);
+      } catch (e) {
+        logs.push(`- ${client.subdomain || ssid}: GAGAL - ${e.toString()}`);
+      }
+    }
+
+    return `Backfill metadata selesai: ${synced} client baru.\n` + logs.join("\n");
+  } catch (e) {
+    return "Error syncAllMetadataClients: " + e.toString();
   }
 }
 

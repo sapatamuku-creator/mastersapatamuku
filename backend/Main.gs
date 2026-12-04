@@ -1701,6 +1701,7 @@ function handleSendAutomationBlast(data) {
 }
 
 function addWish(ssId, name, text) {
+  // --- BACKUP KE SPREADSHEET (jangan sampai gagal menulis sheet membatalkan insert Supabase) ---
   try {
     const ss = getSS(ssId);
     let sheet = ss.getSheetByName("Wishes");
@@ -1725,58 +1726,61 @@ function addWish(ssId, name, text) {
     if (!alreadyInSheet) {
       sheet.appendRow([new Date(), name, text]);
     }
-    
-    // --- INSERT KE SUPABASE wishes_queue (Dengan Proteksi Duplikat) ---
-    try {
-      if (typeof SUPABASE_URL !== 'undefined' && SUPABASE_URL && SUPABASE_URL !== "YOUR_SUPABASE_PROJECT_URL") {
-        // Cek apakah ucapan sudah ada di Supabase
-        let alreadyInSupabase = false;
-        const checkUrl = SUPABASE_URL + "/rest/v1/wishes_queue?ssid=eq." + encodeURIComponent(ssId) + 
-                         "&nama=eq." + encodeURIComponent(name) + 
-                         "&ucapan=eq." + encodeURIComponent(text) + 
-                         "&select=id";
-        const checkRes = supabaseFetch(checkUrl, {
-          method: "get",
-          headers: {
-            "apikey": SUPABASE_KEY,
-            "Authorization": "Bearer " + SUPABASE_KEY
-          },
-          muteHttpExceptions: true
-        });
-        
-        if (checkRes.getResponseCode() === 200) {
-          const checkData = JSON.parse(checkRes.getContentText());
-          if (checkData && checkData.length > 0) {
-            alreadyInSupabase = true;
-          }
-        }
-        
-        if (!alreadyInSupabase) {
-          const payload = {
-            ssid: ssId,
-            nama: name,
-            ucapan: text
-          };
-          supabaseFetch(SUPABASE_URL + "/rest/v1/wishes_queue", {
-            method: "post",
-            headers: {
-              "apikey": SUPABASE_KEY,
-              "Authorization": "Bearer " + SUPABASE_KEY,
-              "Content-Type": "application/json"
-            },
-            payload: JSON.stringify(payload),
-            muteHttpExceptions: true
-          });
+  } catch (sheetErr) {
+    console.warn("addWish: gagal menulis ke Spreadsheet - " + sheetErr.toString());
+  }
+
+  // --- INSERT KE SUPABASE wishes_queue (Dengan Proteksi Duplikat) ---
+  try {
+    if (typeof SUPABASE_URL !== 'undefined' && SUPABASE_URL && SUPABASE_URL !== "YOUR_SUPABASE_PROJECT_URL") {
+      // Cek apakah ucapan sudah ada di Supabase
+      let alreadyInSupabase = false;
+      const checkUrl = SUPABASE_URL + "/rest/v1/wishes_queue?ssid=eq." + encodeURIComponent(ssId) +
+                       "&nama=eq." + encodeURIComponent(name) +
+                       "&ucapan=eq." + encodeURIComponent(text) +
+                       "&select=id";
+      const checkRes = supabaseFetch(checkUrl, {
+        method: "get",
+        headers: {
+          "apikey": SUPABASE_KEY,
+          "Authorization": "Bearer " + SUPABASE_KEY
+        },
+        muteHttpExceptions: true
+      });
+
+      if (checkRes.getResponseCode() === 200) {
+        const checkData = JSON.parse(checkRes.getContentText());
+        if (checkData && checkData.length > 0) {
+          alreadyInSupabase = true;
         }
       }
-    } catch(err) {
-      console.error("Gagal insert ke Supabase wishes_queue: " + err.toString());
-    }
 
-    return { status: "success" };
-  } catch (e) {
-    return { status: "error", message: e.toString() };
+      if (!alreadyInSupabase) {
+        const payload = {
+          ssid: ssId,
+          nama: name,
+          ucapan: text
+        };
+        const insertRes = supabaseFetch(SUPABASE_URL + "/rest/v1/wishes_queue", {
+          method: "post",
+          headers: {
+            "apikey": SUPABASE_KEY,
+            "Authorization": "Bearer " + SUPABASE_KEY,
+            "Content-Type": "application/json"
+          },
+          payload: JSON.stringify(payload),
+          muteHttpExceptions: true
+        });
+        if (insertRes.getResponseCode() >= 300) {
+          console.error("addWish: insert Supabase gagal (" + insertRes.getResponseCode() + "): " + insertRes.getContentText());
+        }
+      }
+    }
+  } catch(err) {
+    console.error("Gagal insert ke Supabase wishes_queue: " + err.toString());
   }
+
+  return { status: "success" };
 }
 
 function getWishes(ssId) {
