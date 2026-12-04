@@ -163,7 +163,7 @@
             background-size: cover;
             background-position: center;
             opacity: 0;
-            transition: opacity 2.5s ease;
+            transition: opacity 1.2s ease;
         }
 
         .slide.active {
@@ -243,9 +243,29 @@
             overflow: hidden;
         }
 
+        .marquee-viewport {
+            width: 100%;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+        }
+
+        /* Ticker pakai animasi transform (jalan di compositor), bukan <marquee>
+           yang update posisinya di main thread: saat main thread stall (buat kartu
+           vendor, dsb) teksnya freeze lalu meloncat. */
         #marquee-log {
             font-size: clamp(1.2rem, 2.5vw, 2.2rem);
             white-space: nowrap;
+            display: inline-block;
+            flex: 0 0 auto;
+            padding-left: 100%;
+            will-change: transform;
+            animation: marquee-scroll 24s linear infinite;
+        }
+
+        @keyframes marquee-scroll {
+            from { transform: translate3d(0, 0, 0); }
+            to { transform: translate3d(-100%, 0, 0); }
         }
 
         /* Clock Style */
@@ -318,7 +338,7 @@
             position: absolute;
             width: 100%;
             text-align: center;
-            transition: all 1.2s cubic-bezier(0.16, 1, 0.3, 1);
+            transition: transform 1.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 1.2s cubic-bezier(0.16, 1, 0.3, 1);
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -419,12 +439,12 @@
                 <div id="realtime-clock" class="text-[14px] font-bold tracking-[2px] text-white">00:00:00</div>
             </div>
             <!-- Rundown View -->
-            <div id="rundown-view" class="flex-grow flex flex-col justify-start transition-all duration-1000 opacity-100">
+            <div id="rundown-view" class="flex-grow flex flex-col justify-start transition-opacity duration-500 opacity-100">
                 <div id="rundown-list" class="flex-grow"></div>
             </div>
 
             <!-- Vendor View -->
-            <div id="vendor-view" class="absolute inset-x-0 bottom-[8vh] top-[10vh] px-[2.5vw] flex flex-col transition-all duration-1000 opacity-0 pointer-events-none">
+            <div id="vendor-view" class="absolute inset-x-0 bottom-[8vh] top-[10vh] px-[2.5vw] flex flex-col transition-opacity duration-500 opacity-0 pointer-events-none">
                 <div class="vendor-display-area flex-grow"></div>
             </div>
             <div class="powered-by">Powered by <span>SapaTamu.ku</span></div>
@@ -448,7 +468,9 @@
                 </div>
             </div>
             <div class="footer">
-                <marquee id="marquee-log" class="text-white font-bold tracking-wider" scrollamount="25" scrolldelay="0"></marquee>
+                <div class="marquee-viewport">
+                    <span id="marquee-log" class="text-white font-bold tracking-wider"></span>
+                </div>
             </div>
         </div>
     </div>
@@ -500,10 +522,15 @@
         let rotationStarted = false;
 
         // Helper: wrap characters in spans for wave rotation animation
+        // [perf] Batasi jumlah span beranimasi (maks 24) — puluhan span 3D beranimasi
+        // sekaligus bikin stall ~200-300ms di TV box saat kartu vendor dibuat.
         function wrapCharacters(text, delayStart = 0) {
             if (!text) return '';
-            return text.toString().split('').map((char, i) => {
+            const chars = text.toString().split('');
+            const animatedCount = Math.min(chars.length, 24);
+            return chars.map((char, i) => {
                 if (char === ' ') return '<span>&nbsp;</span>';
+                if (i >= animatedCount) return sanitizeHTML(char);
                 const delay = delayStart + (i * 0.03); // 30ms delay per character
                 return `<span class="char-span" style="animation-delay: ${delay}s">${char}</span>`;
             }).join('');
@@ -976,6 +1003,23 @@
         // ────────────────────────────────────────────────────────────
         // JALUR 2: WISHES (UCAPAN) UNTUK MARQUEE
         // ────────────────────────────────────────────────────────────
+        // [perf] Set teks ticker sekaligus hitung durasi supaya kecepatan tetap (~280 px/s,
+        // mirip marquee lama ~294 px/s). Animasi transform jalan di compositor, jadi
+        // tidak ikut freeze saat main thread stall.
+        function setMarqueeText(text) {
+            const el = document.getElementById('marquee-log');
+            if (!el) return;
+            el.textContent = text || '';
+            el.style.paddingLeft = '0';
+            const textW = el.scrollWidth || 0;
+            const boxW = el.parentElement ? el.parentElement.clientWidth : 0;
+            el.style.paddingLeft = '';
+            const dur = Math.max(3, Math.min(90, (boxW + textW) / 280));
+            el.style.animation = 'none';
+            void el.offsetWidth;
+            el.style.animation = 'marquee-scroll ' + dur.toFixed(1) + 's linear infinite';
+        }
+
         async function syncWishesDisplay() {
             if (!ssId) return;
             try {
@@ -991,9 +1035,9 @@
                         const cleanUcapan = (w.ucapan || '').replace(/(\r\n|\n|\r)/gm, " ");
                         return `${w.nama || 'Tamu'}: ${cleanUcapan}`;
                     }).join("  •  ");
-                    document.getElementById('marquee-log').innerText = wishesText;
+                    setMarqueeText(wishesText);
                 } else {
-                    document.getElementById('marquee-log').innerText = "BELUM ADA UCAPAN";
+                    setMarqueeText("BELUM ADA UCAPAN");
                 }
             } catch (e) {
                 console.warn("wishes_queue sync error:", e);
@@ -1026,7 +1070,7 @@
                                     const currentMarquee = document.getElementById('marquee-log').innerText;
                                     const cleanUcapan = record.ucapan.replace(/(\r\n|\n|\r)/gm, " ");
                                     const newWish = `${record.nama || 'Tamu'}: ${cleanUcapan}`;
-                                    document.getElementById('marquee-log').innerText = newWish + "  •  " + currentMarquee;
+                                    setMarqueeText(newWish + "  •  " + currentMarquee);
                                     window.dispatchEvent(new Event('sapa-activity')); // Reset timer idle
                                 }
                             }
